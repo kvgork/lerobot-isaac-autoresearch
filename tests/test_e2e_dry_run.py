@@ -116,3 +116,28 @@ def test_wrapper_dry_run_does_not_invoke_heavy_backend(tmp_path: Path) -> None:
     # The actual sheeprl invocation must NOT have happened.
     assert "ERROR: 'sheeprl' not found" not in proc.stdout
     assert "Connection refused" not in proc.stdout
+
+
+@pytest.mark.requires_workspace_root
+def test_wrapper_dry_run_lora_smolvla(tmp_path: Path) -> None:
+    """End-to-end dry-run with --use_lora must still emit pc_success line."""
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "lerobot_isaac_autoresearch.train_wrapper",
+            "--target_arch", "smolvla",
+            "--dataset", str(tmp_path / "fake"),
+            "--output_dir", str(tmp_path / "out"),
+            "--steps", "10", "--batch_size", "4",
+            "--use_lora", "--lora_rank", "8", "--lora_alpha", "16",
+            "--lora_dropout", "0.05", "--lora_target_modules", "attn_qv",
+            "--dry_run",
+        ],
+        capture_output=True, text=True, timeout=60, cwd=str(WORKSPACE_ROOT),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    last_line = [ln for ln in proc.stdout.splitlines() if ln.strip()][-1]
+    match = EXECUTOR_REGEX.search(last_line)
+    assert match and match.group(1) == "pc_success"
+    # LoRA config echo must appear somewhere upstream in stdout.
+    out_lower = proc.stdout.lower()
+    assert ("lora_rank" in out_lower) or ("r=8" in proc.stdout)

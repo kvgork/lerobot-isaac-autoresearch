@@ -55,6 +55,17 @@ def _build_cmd(args: argparse.Namespace) -> list[str]:
         cmd += ["--batch_size", str(args.batch_size)]
     if args.dry_run:
         cmd += ["--dry_run"]
+    # Forward LoRA / PEFT flags (Phase 2.2) — only when explicitly set.
+    if args.use_lora:
+        cmd += ["--use_lora"]
+    if args.lora_rank is not None:
+        cmd += ["--lora_rank", str(args.lora_rank)]
+    if args.lora_alpha is not None:
+        cmd += ["--lora_alpha", str(args.lora_alpha)]
+    if args.lora_dropout is not None:
+        cmd += ["--lora_dropout", str(args.lora_dropout)]
+    if args.lora_target_modules is not None:
+        cmd += ["--lora_target_modules", args.lora_target_modules]
     # Forward any extra unknown args verbatim.
     if args.extra:
         cmd += args.extra
@@ -211,6 +222,12 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         action="store_true",
         help="Pass --dry_run to the adapter; no training executed.",
     )
+    # LoRA / PEFT flags (Phase 2.1) — default=None so unset flags are omitted from cmd.
+    parser.add_argument("--use_lora", action="store_true")
+    parser.add_argument("--lora_rank", type=int, default=None)
+    parser.add_argument("--lora_alpha", type=int, default=None)
+    parser.add_argument("--lora_dropout", type=float, default=None)
+    parser.add_argument("--lora_target_modules", default=None)
     known, extra = parser.parse_known_args(argv)
     known.extra = extra
     return known, extra
