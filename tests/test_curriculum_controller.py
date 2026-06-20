@@ -375,3 +375,190 @@ def test_history_record_matches_dashboard_schema(tmp_path):
     for key in CURRICULUM_HISTORY_SCHEMA:
         assert key in history_df.columns, f"Missing column: {key}"
     assert len(history_df) == 1
+
+
+# ---------------------------------------------------------------------------
+# Distance-curriculum tests
+# ---------------------------------------------------------------------------
+
+
+class TestDistanceCurriculum:
+    """Tests for the additive distance-curriculum capability."""
+
+    # --- imports at class level so every method gets them cleanly ---
+
+    @pytest.fixture(autouse=True)
+    def _imports(self):
+        from lerobot_isaac_autoresearch.curriculum_controller import (
+            DISTANCE_LADDER,
+            MAX_DISTANCE_STEP,
+            MIN_DISTANCE_STEP,
+            PLACE_SUCCESS_THRESHOLD,
+            advance_distance,
+            decide_advance_distance,
+            distance_step_env_values,
+            load_distance_step,
+        )
+
+        self.DISTANCE_LADDER = DISTANCE_LADDER
+        self.MAX_DISTANCE_STEP = MAX_DISTANCE_STEP
+        self.MIN_DISTANCE_STEP = MIN_DISTANCE_STEP
+        self.PLACE_SUCCESS_THRESHOLD = PLACE_SUCCESS_THRESHOLD
+        self.advance_distance = advance_distance
+        self.decide_advance_distance = decide_advance_distance
+        self.distance_step_env_values = distance_step_env_values
+        self.load_distance_step = load_distance_step
+
+    # -----------------------------------------------------------------------
+    # decide_advance_distance
+    # -----------------------------------------------------------------------
+
+    def test_decide_below_threshold_returns_false(self):
+        """Rate below threshold → False."""
+        assert self.decide_advance_distance(0, self.PLACE_SUCCESS_THRESHOLD - 0.01) is False
+
+    def test_decide_at_threshold_returns_true(self):
+        """Rate exactly at threshold → True."""
+        assert self.decide_advance_distance(0, self.PLACE_SUCCESS_THRESHOLD) is True
+
+    def test_decide_above_threshold_returns_true(self):
+        """Rate above threshold → True."""
+        assert self.decide_advance_distance(0, 1.0) is True
+
+    def test_decide_at_max_step_returns_false_even_at_1(self):
+        """No advance past MAX_DISTANCE_STEP even with perfect rate."""
+        assert self.decide_advance_distance(self.MAX_DISTANCE_STEP, 1.0) is False
+
+    # -----------------------------------------------------------------------
+    # distance_step_env_values
+    # -----------------------------------------------------------------------
+
+    def test_env_values_step_0_correct(self):
+        """Step 0 returns the first ladder entry as plain str floats."""
+        result = self.distance_step_env_values(0)
+        x0, y0 = self.DISTANCE_LADDER[0]
+        assert result == {
+            "LEROBOT_ISAAC_OBJECT_X": str(x0),
+            "LEROBOT_ISAAC_OBJECT_Y": str(y0),
+        }
+
+    def test_env_values_step_4_correct(self):
+        """Step 4 (MAX_DISTANCE_STEP) returns the last ladder entry."""
+        result = self.distance_step_env_values(4)
+        x4, y4 = self.DISTANCE_LADDER[4]
+        assert result == {
+            "LEROBOT_ISAAC_OBJECT_X": str(x4),
+            "LEROBOT_ISAAC_OBJECT_Y": str(y4),
+        }
+
+    def test_env_values_negative_raises_value_error(self):
+        """Negative index raises ValueError naming the bad index."""
+        with pytest.raises(ValueError, match="-1"):
+            self.distance_step_env_values(-1)
+
+    def test_env_values_out_of_range_high_raises_value_error(self):
+        """Index one past MAX raises ValueError."""
+        with pytest.raises(ValueError, match="5"):
+            self.distance_step_env_values(5)
+
+    # -----------------------------------------------------------------------
+    # load_distance_step — defaults
+    # -----------------------------------------------------------------------
+
+    def test_load_distance_step_missing_file_returns_min(self, tmp_path):
+        """No file → returns MIN_DISTANCE_STEP."""
+        assert self.load_distance_step(tmp_path) == self.MIN_DISTANCE_STEP
+
+    def test_load_distance_step_corrupt_json_returns_min(self, tmp_path):
+        """Corrupted JSON → returns MIN_DISTANCE_STEP."""
+        (tmp_path / "curriculum_distance.json").write_text("not json")
+        assert self.load_distance_step(tmp_path) == self.MIN_DISTANCE_STEP
+
+    # -----------------------------------------------------------------------
+    # advance_distance — no-advance path
+    # -----------------------------------------------------------------------
+
+    def test_no_advance_writes_nothing_extra(self, tmp_path):
+        """No-advance leaves no curriculum_distance.json or .tmp files."""
+        result = self.advance_distance(tmp_path, place_success_rate=0.0)
+        assert result["advanced"] is False
+        assert not (tmp_path / "curriculum_distance.json").exists()
+        assert not (tmp_path / "curriculum_distance_history.jsonl").exists()
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_no_advance_returns_current_step_and_xy(self, tmp_path):
+        """No-advance result contains current step and correct object_xy."""
+        result = self.advance_distance(tmp_path, place_success_rate=0.0)
+        assert result["step"] == self.MIN_DISTANCE_STEP
+        assert result["object_xy"] == self.DISTANCE_LADDER[self.MIN_DISTANCE_STEP]
+
+    # -----------------------------------------------------------------------
+    # advance_distance — advance path
+    # -----------------------------------------------------------------------
+
+    def test_advance_writes_valid_distance_json(self, tmp_path):
+        """Successful advance writes parseable curriculum_distance.json."""
+        result = self.advance_distance(tmp_path, place_success_rate=1.0)
+        assert result["advanced"] is True
+        assert result["step"] == 1
+
+        dist_file = tmp_path / "curriculum_distance.json"
+        assert dist_file.exists()
+        data = json.loads(dist_file.read_text(encoding="utf-8"))
+        assert data["step"] == 1
+        assert data["object_x"] == pytest.approx(self.DISTANCE_LADDER[1][0])
+        assert data["object_y"] == pytest.approx(self.DISTANCE_LADDER[1][1])
+        assert "place_success" in data
+        assert "updated" in data
+
+    def test_advance_appends_one_history_line(self, tmp_path):
+        """Successful advance appends exactly one line to history jsonl."""
+        self.advance_distance(tmp_path, place_success_rate=1.0)
+        history_path = tmp_path / "curriculum_distance_history.jsonl"
+        assert history_path.exists()
+        lines = history_path.read_text().strip().splitlines()
+        assert len(lines) == 1
+        record = json.loads(lines[0])
+        assert "ts" in record
+        assert record["step"] == 1
+        assert "advancement_reason" in record
+        assert "task_config_diff" in record
+        assert "LEROBOT_ISAAC_OBJECT_X" in record["task_config_diff"]
+        assert "LEROBOT_ISAAC_OBJECT_Y" in record["task_config_diff"]
+
+    def test_no_tmp_file_after_advance(self, tmp_path):
+        """No leftover .tmp file after a successful advance."""
+        self.advance_distance(tmp_path, place_success_rate=1.0)
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_two_sequential_advances_step_0_to_2(self, tmp_path):
+        """Two sequential advances move step 0 → 1 → 2 correctly."""
+        r1 = self.advance_distance(tmp_path, place_success_rate=1.0)
+        assert r1["advanced"] is True
+        assert r1["step"] == 1
+
+        r2 = self.advance_distance(tmp_path, place_success_rate=1.0)
+        assert r2["advanced"] is True
+        assert r2["step"] == 2
+
+        data = json.loads(
+            (tmp_path / "curriculum_distance.json").read_text(encoding="utf-8")
+        )
+        assert data["step"] == 2
+        assert data["object_x"] == pytest.approx(self.DISTANCE_LADDER[2][0])
+        assert data["object_y"] == pytest.approx(self.DISTANCE_LADDER[2][1])
+
+        lines = (tmp_path / "curriculum_distance_history.jsonl").read_text().strip().splitlines()
+        assert len(lines) == 2
+        steps = [json.loads(ln)["step"] for ln in lines]
+        assert steps == [1, 2]
+
+    def test_distance_json_does_not_pollute_stage_json(self, tmp_path):
+        """advance_distance does not touch curriculum_stage.json."""
+        self.advance_distance(tmp_path, place_success_rate=1.0)
+        assert not (tmp_path / "curriculum_stage.json").exists()
+
+    def test_stage_advance_does_not_pollute_distance_json(self, tmp_path):
+        """advance() does not touch curriculum_distance.json."""
+        advance(tmp_path, pc_success=0.90, task_success=0.88)
+        assert not (tmp_path / "curriculum_distance.json").exists()

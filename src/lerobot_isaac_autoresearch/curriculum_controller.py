@@ -279,3 +279,231 @@ def stage_env_value(stage: int) -> str:
         so advancement is reflected without manual edits.
     """
     return str(stage)
+
+
+# ---------------------------------------------------------------------------
+# Distance-curriculum constants
+# ---------------------------------------------------------------------------
+
+#: Five die (OBJECT_X, OBJECT_Y) spawn-position steps for the carry-place
+#: curriculum.  Each step moves the die closer to the bin along the approach
+#: path.  Driven via ``LEROBOT_ISAAC_OBJECT_X`` / ``LEROBOT_ISAAC_OBJECT_Y``.
+DISTANCE_LADDER: list[tuple[float, float]] = [
+    (0.16, -0.10),
+    (0.165, -0.06),
+    (0.17, -0.02),
+    (0.175, 0.02),
+    (0.18, 0.05),
+]
+
+#: Fixed bin position — the place target (does not change across steps).
+TARGET_POS: tuple[float, float] = (0.22, -0.13)
+
+#: Minimum place-success rate (trailing-60 window) required to advance a step.
+PLACE_SUCCESS_THRESHOLD: float = 0.50
+
+#: Lowest valid distance-curriculum step index.
+MIN_DISTANCE_STEP: int = 0
+
+#: Highest valid distance-curriculum step index (= len(DISTANCE_LADDER) - 1).
+MAX_DISTANCE_STEP: int = len(DISTANCE_LADDER) - 1  # 4
+
+# ---------------------------------------------------------------------------
+# Distance-curriculum decision logic
+# ---------------------------------------------------------------------------
+
+
+def decide_advance_distance(
+    step_idx: int,
+    place_success_rate: float,
+    threshold: float = PLACE_SUCCESS_THRESHOLD,
+) -> bool:
+    """Decide whether the distance curriculum should advance from *step_idx*.
+
+    Returns ``True`` iff both:
+
+    1. ``step_idx < MAX_DISTANCE_STEP`` — there is a harder step to advance to.
+    2. ``place_success_rate >= threshold`` — the agent meets the success bar.
+
+    Mirrors the structure of :func:`decide_advance`.
+
+    Parameters
+    ----------
+    step_idx:
+        Current distance-curriculum step (0–4).
+    place_success_rate:
+        Trailing-60-episode place-success rate reported by the evaluator.
+    threshold:
+        Minimum success rate required to advance.  Defaults to
+        ``PLACE_SUCCESS_THRESHOLD`` (0.50).
+    """
+    if step_idx >= MAX_DISTANCE_STEP:
+        return False
+    return place_success_rate >= threshold
+
+
+# ---------------------------------------------------------------------------
+# Distance-curriculum env-var helper
+# ---------------------------------------------------------------------------
+
+
+def distance_step_env_values(step_idx: int) -> dict[str, str]:
+    """Return the env-var dict for a distance-curriculum step.
+
+    Parameters
+    ----------
+    step_idx:
+        Distance step index (0–``MAX_DISTANCE_STEP``).
+
+    Returns
+    -------
+    dict
+        ``{"LEROBOT_ISAAC_OBJECT_X": "<x>", "LEROBOT_ISAAC_OBJECT_Y": "<y>"}``
+        where the coordinate strings are plain ``str(float)`` representations
+        (no ``repr``-style trailing zeros or scientific notation for these
+        values).
+
+    Raises
+    ------
+    ValueError
+        When *step_idx* is outside ``[MIN_DISTANCE_STEP, MAX_DISTANCE_STEP]``.
+    """
+    if not (MIN_DISTANCE_STEP <= step_idx <= MAX_DISTANCE_STEP):
+        raise ValueError(
+            f"step_idx {step_idx!r} is out of range "
+            f"[{MIN_DISTANCE_STEP}, {MAX_DISTANCE_STEP}]"
+        )
+    x, y = DISTANCE_LADDER[step_idx]
+    return {
+        "LEROBOT_ISAAC_OBJECT_X": str(x),
+        "LEROBOT_ISAAC_OBJECT_Y": str(y),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Distance-curriculum state I/O
+# ---------------------------------------------------------------------------
+
+
+def load_distance_step(outputs_dir: str | Path = "outputs") -> int:
+    """Read the current distance-curriculum step from disk.
+
+    Reads ``outputs/curriculum_distance.json``.  Returns ``MIN_DISTANCE_STEP``
+    when the file is absent, unreadable, or does not contain a valid ``step``
+    integer — mirroring :func:`current_stage_int`'s try/except pattern.
+
+    Parameters
+    ----------
+    outputs_dir:
+        Directory where ``curriculum_distance.json`` lives.
+    """
+    path = Path(outputs_dir) / "curriculum_distance.json"
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
+        return int(data["step"])
+    except (OSError, json.JSONDecodeError, KeyError, ValueError, TypeError):
+        return MIN_DISTANCE_STEP
+
+
+# ---------------------------------------------------------------------------
+# Distance-curriculum advance
+# ---------------------------------------------------------------------------
+
+
+def advance_distance(
+    outputs_dir: str | Path,
+    place_success_rate: float,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Attempt to advance the distance-curriculum step.
+
+    Reads the current step via :func:`load_distance_step`, evaluates
+    :func:`decide_advance_distance`, and — when the advance is warranted —
+    atomically writes:
+
+    * ``curriculum_distance.json`` (overwritten via temp + ``os.replace``,
+      same atomic pattern as :func:`advance`).
+    * ``curriculum_distance_history.jsonl`` (one record appended).
+
+    These files are SEPARATE from ``curriculum_stage.json`` and
+    ``curriculum_history.jsonl`` so the DR-stage state is never disturbed.
+
+    Parameters
+    ----------
+    outputs_dir:
+        Workspace ``outputs/`` directory (created if missing).
+    place_success_rate:
+        Trailing-60-episode place-success rate from the evaluator.
+    reason:
+        Optional human-readable explanation.  Auto-generated when ``None``.
+
+    Returns
+    -------
+    dict
+        ``{"advanced": bool, "step": int, "object_xy": (x, y), "reason": str}``
+
+        * ``advanced`` — whether the step was bumped.
+        * ``step`` — the step value **after** the call.
+        * ``object_xy`` — the ``(OBJECT_X, OBJECT_Y)`` tuple for the current step.
+        * ``reason`` — the advancement reason string (or a no-advance note).
+    """
+    outputs_path = Path(outputs_dir)
+    outputs_path.mkdir(parents=True, exist_ok=True)
+
+    current = load_distance_step(outputs_dir)
+
+    if not decide_advance_distance(current, place_success_rate):
+        no_advance_reason = (
+            f"No distance advance from step {current}: "
+            f"place_success_rate={place_success_rate:.3f} "
+            f"(threshold={PLACE_SUCCESS_THRESHOLD:.2f})"
+        )
+        return {
+            "advanced": False,
+            "step": current,
+            "object_xy": DISTANCE_LADDER[current],
+            "reason": no_advance_reason,
+        }
+
+    new_step = current + 1
+    ts = datetime.now(timezone.utc).isoformat()
+    x, y = DISTANCE_LADDER[new_step]
+
+    if reason is None:
+        reason = (
+            f"Auto-advance distance step {current}→{new_step}: "
+            f"place_success_rate={place_success_rate:.3f} "
+            f">= {PLACE_SUCCESS_THRESHOLD:.2f}"
+        )
+
+    # Atomically overwrite curriculum_distance.json.
+    distance_snapshot: dict[str, Any] = {
+        "step": new_step,
+        "object_x": x,
+        "object_y": y,
+        "place_success": place_success_rate,
+        "updated": ts,
+    }
+    dist_path = outputs_path / "curriculum_distance.json"
+    tmp_path = dist_path.with_name(dist_path.name + ".tmp")
+    tmp_path.write_text(json.dumps(distance_snapshot, indent=2), encoding="utf-8")
+    os.replace(tmp_path, dist_path)
+
+    # Append one record to curriculum_distance_history.jsonl.
+    history_record: dict[str, Any] = {
+        "ts": ts,
+        "step": new_step,
+        "advancement_reason": reason,
+        "task_config_diff": distance_step_env_values(new_step),
+    }
+    history_path = outputs_path / "curriculum_distance_history.jsonl"
+    with history_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(history_record) + "\n")
+
+    return {
+        "advanced": True,
+        "step": new_step,
+        "object_xy": DISTANCE_LADDER[new_step],
+        "reason": reason,
+    }
