@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -320,41 +321,71 @@ class TestStopsAtMaxStep:
 # ---------------------------------------------------------------------------
 
 
+def _fake_tb_modules(fake_ea: MagicMock) -> dict[str, ModuleType]:
+    """Build a fake ``tensorboard`` module tree for ``sys.modules`` injection.
+
+    ``_derive_place_success_from_tb`` lazily imports ``event_accumulator``
+    INSIDE the function body (soft-import discipline), so patching it as an
+    attribute of ``curriculum_campaign`` can never work — the name is
+    resolved through the import system at call time, not through the module
+    namespace.  Injecting a fake module tree into ``sys.modules`` intercepts
+    that lazy import deterministically, whether or not the real tensorboard
+    is installed in the running environment.
+    """
+    ea_mod = ModuleType("tensorboard.backend.event_processing.event_accumulator")
+    ea_mod.EventAccumulator = MagicMock(return_value=fake_ea)  # type: ignore[attr-defined]
+    ea_mod.SCALARS = "scalars"  # type: ignore[attr-defined]
+    ep_mod = ModuleType("tensorboard.backend.event_processing")
+    ep_mod.event_accumulator = ea_mod  # type: ignore[attr-defined]
+    backend_mod = ModuleType("tensorboard.backend")
+    backend_mod.event_processing = ep_mod  # type: ignore[attr-defined]
+    tb_mod = ModuleType("tensorboard")
+    tb_mod.backend = backend_mod  # type: ignore[attr-defined]
+    return {
+        "tensorboard": tb_mod,
+        "tensorboard.backend": backend_mod,
+        "tensorboard.backend.event_processing": ep_mod,
+        "tensorboard.backend.event_processing.event_accumulator": ea_mod,
+    }
+
+
+# A None entry in sys.modules makes the lazy import raise ImportError.
+_TB_BLOCKED: dict[str, None] = {
+    "tensorboard": None,
+    "tensorboard.backend": None,
+    "tensorboard.backend.event_processing": None,
+    "tensorboard.backend.event_processing.event_accumulator": None,
+}
+
+
 class TestDerivePlaceSuccess:
     def test_returns_zero_when_tensorboard_not_installed(self, tmp_path):
         """When tensorboard is not importable, returns 0.0 gracefully."""
-        with patch.dict(sys.modules, {"tensorboard": None, "tensorboard.backend": None, "tensorboard.backend.event_processing": None}):
-            # Force the import to fail inside the function.
-            with patch(
-                "lerobot_isaac_autoresearch.curriculum_campaign._derive_place_success_from_tb"
-            ) as mock_fn:
-                mock_fn.return_value = 0.0
-                result = _derive_place_success_from_tb(tmp_path / "nonexistent")
-                # Without the patch, the real function handles ImportError → 0.0.
-                # With the patch above, just verify the mock path is hit.
-        # Also test real function with missing dir directly.
-        result = _derive_place_success_from_tb(tmp_path / "nonexistent")
+        with patch.dict(sys.modules, _TB_BLOCKED):
+            result = _derive_place_success_from_tb(tmp_path / "nonexistent")
         assert result == 0.0
 
     def test_returns_zero_when_version_dir_missing(self, tmp_path):
-        """Missing version_0/ directory → 0.0."""
-        result = _derive_place_success_from_tb(tmp_path)
+        """Missing version_0/ directory → 0.0 (import succeeds, dir check fails)."""
+        fake_ea = MagicMock()
+        with patch.dict(sys.modules, _fake_tb_modules(fake_ea)):
+            result = _derive_place_success_from_tb(tmp_path)
         assert result == 0.0
+        fake_ea.Reload.assert_not_called()
 
     def test_correct_fraction_from_mocked_scalars(self, tmp_path):
         """Correct success fraction computed from mocked EA scalars."""
-        # Build a fake EventAccumulator with 10 scalars: 5 below 300, 5 above.
         version_dir = tmp_path / "version_0"
         version_dir.mkdir()
 
-        FakeScalar = MagicMock
+        # 10 scalars: 5 below max_episode_steps (success), 5 at the ceiling.
         scalars = []
-        for i in range(5):
-            s = FakeScalar()
+        for _ in range(5):
+            s = MagicMock()
             s.value = 100.0  # below max_episode_steps → success
             scalars.append(s)
-        for i in range(5):
-            s = FakeScalar()
+        for _ in range(5):
+            s = MagicMock()
             s.value = 300.0  # equal to max_episode_steps → NOT success
             scalars.append(s)
 
@@ -362,37 +393,12 @@ class TestDerivePlaceSuccess:
         fake_ea.Tags.return_value = {"scalars": ["Game/ep_len_avg"]}
         fake_ea.Scalars.return_value = scalars
 
-        with patch(
-            "lerobot_isaac_autoresearch.curriculum_campaign.event_accumulator",
-            create=True,
-        ):
-            with patch(
-                "lerobot_isaac_autoresearch.curriculum_campaign._derive_place_success_from_tb"
-            ) as mock_fn:
-                mock_fn.return_value = 0.5
-                result = _derive_place_success_from_tb(
-                    tmp_path, max_episode_steps=300, trailing_n=10
-                )
-        # The actual function without mocking: 5/10 = 0.5.
-        # Since we can't easily inject the fake EA without patching the import
-        # machinery, we directly exercise the logic with a second approach:
-        # use the real function with a mocked EventAccumulator.
-        try:
-            from tensorboard.backend.event_processing import event_accumulator as ea_mod  # type: ignore  # noqa: F401
-            _tb_available = True
-        except ImportError:
-            _tb_available = False
-
-        if _tb_available:
-            with patch(
-                "lerobot_isaac_autoresearch.curriculum_campaign.event_accumulator"
-            ) as mock_ea_mod:
-                mock_ea_mod.EventAccumulator.return_value = fake_ea
-                mock_ea_mod.SCALARS = "scalars"
-                result2 = _derive_place_success_from_tb(
-                    tmp_path, max_episode_steps=300, trailing_n=10
-                )
-                assert result2 == pytest.approx(0.5)
+        with patch.dict(sys.modules, _fake_tb_modules(fake_ea)):
+            result = _derive_place_success_from_tb(
+                tmp_path, max_episode_steps=300, trailing_n=10
+            )
+        assert result == pytest.approx(0.5)
+        fake_ea.Reload.assert_called_once()
 
     def test_returns_zero_when_tag_absent(self, tmp_path):
         """When the tag is not in TB scalars, returns 0.0."""
@@ -403,24 +409,11 @@ class TestDerivePlaceSuccess:
         fake_ea.Tags.return_value = {"scalars": ["SomeOtherTag"]}
         fake_ea.Scalars.return_value = []
 
-        try:
-            from tensorboard.backend.event_processing import event_accumulator as ea_mod  # type: ignore  # noqa: F401
-            _tb_available = True
-        except ImportError:
-            _tb_available = False
-
-        if _tb_available:
-            with patch(
-                "lerobot_isaac_autoresearch.curriculum_campaign.event_accumulator"
-            ) as mock_ea_mod:
-                mock_ea_mod.EventAccumulator.return_value = fake_ea
-                mock_ea_mod.SCALARS = "scalars"
-                result = _derive_place_success_from_tb(
-                    tmp_path, max_episode_steps=300, trailing_n=10
-                )
-                assert result == 0.0
-        else:
-            pytest.skip("tensorboard not installed; skipping TB tag-absent test")
+        with patch.dict(sys.modules, _fake_tb_modules(fake_ea)):
+            result = _derive_place_success_from_tb(
+                tmp_path, max_episode_steps=300, trailing_n=10
+            )
+        assert result == 0.0
 
 
 # ---------------------------------------------------------------------------
