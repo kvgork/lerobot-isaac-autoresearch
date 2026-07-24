@@ -35,7 +35,11 @@ from lerobot_isaac_autoresearch.train_wrapper import (  # noqa: E402  — sys.pa
 # parse_args tests
 # ---------------------------------------------------------------------------
 
-VALID_ARCHES = ["smolvla", "act", "diffusion", "dreamerv3", "le_world_model"]
+VALID_ARCHES = [
+    "smolvla", "act", "diffusion",
+    "vla_jepa", "fastwam", "lingbot_va",  # lerobot 0.6.0 world-model policies
+    "dreamerv3", "le_world_model",
+]
 
 
 @pytest.mark.parametrize("arch", VALID_ARCHES)

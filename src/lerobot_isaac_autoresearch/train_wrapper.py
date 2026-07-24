@@ -204,7 +204,11 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser.add_argument(
         "--target_arch",
         required=True,
-        choices=["smolvla", "act", "diffusion", "dreamerv3", "le_world_model"],
+        choices=[
+            "smolvla", "act", "diffusion",
+            "vla_jepa", "fastwam", "lingbot_va",  # lerobot 0.6.0 world-model policies
+            "dreamerv3", "le_world_model",
+        ],
         help="Which training target to invoke.",
     )
     parser.add_argument("--dataset", default=None, help="Path to dataset.")
