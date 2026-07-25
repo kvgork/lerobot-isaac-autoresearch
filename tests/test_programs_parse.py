@@ -25,10 +25,17 @@ import pytest
 PACKAGE_ROOT = Path(__file__).parent.parent
 PROGRAMS_DIR = PACKAGE_ROOT / "programs"
 
+# Workspace-level programs/ holds the domain-aware variants (e.g. the LoRA
+# program). Test file lives at: src/lerobot-isaac-autoresearch/tests/<file>.py
+# so workspace root is four parents up.
+WORKSPACE_ROOT = Path(__file__).parent.parent.parent.parent
+WORKSPACE_PROGRAMS_DIR = WORKSPACE_ROOT / "programs"
+
 PROGRAM_FILES = [
     PROGRAMS_DIR / "lerobot-policy.md",
     PROGRAMS_DIR / "dreamerv3.md",
     PROGRAMS_DIR / "leworldmodel.md",
+    WORKSPACE_PROGRAMS_DIR / "lerobot-policy-smolvla-lora.md",
 ]
 
 

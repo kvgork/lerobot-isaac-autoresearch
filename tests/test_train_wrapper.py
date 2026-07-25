@@ -35,7 +35,11 @@ from lerobot_isaac_autoresearch.train_wrapper import (  # noqa: E402  — sys.pa
 # parse_args tests
 # ---------------------------------------------------------------------------
 
-VALID_ARCHES = ["smolvla", "act", "diffusion", "dreamerv3", "le_world_model"]
+VALID_ARCHES = [
+    "smolvla", "act", "diffusion",
+    "vla_jepa", "fastwam", "lingbot_va",  # lerobot 0.6.0 world-model policies
+    "dreamerv3", "le_world_model",
+]
 
 
 @pytest.mark.parametrize("arch", VALID_ARCHES)
@@ -152,3 +156,48 @@ def test_detect_oom_negative() -> None:
 def test_detect_oom_case_insensitive() -> None:
     lines = ["runtimeerror: cuda out of memory"]
     assert _detect_oom(lines) is True
+
+
+# ---------------------------------------------------------------------------
+# LoRA flag passthrough tests (Phase 2 contract)
+# ---------------------------------------------------------------------------
+
+
+class TestLoraFlagPassthrough:
+    """train_wrapper must forward all five LoRA flags into the subprocess cmd."""
+
+    def test_use_lora_parsed(self) -> None:
+        args, _ = parse_args(["--target_arch", "smolvla", "--use_lora"])
+        assert args.use_lora is True
+
+    def test_lora_rank_parsed(self) -> None:
+        args, _ = parse_args(["--target_arch", "smolvla", "--lora_rank", "16"])
+        assert args.lora_rank == 16
+
+    def test_build_cmd_contains_use_lora(self) -> None:
+        from lerobot_isaac_autoresearch.train_wrapper import _build_cmd
+
+        args, _ = parse_args(
+            [
+                "--target_arch", "smolvla", "--use_lora",
+                "--lora_rank", "8", "--lora_alpha", "16",
+                "--lora_dropout", "0.05", "--lora_target_modules", "attn_qv",
+            ]
+        )
+        cmd = _build_cmd(args)
+        assert "--use_lora" in cmd
+        assert "--lora_rank" in cmd and "8" in cmd
+        assert "--lora_alpha" in cmd and "16" in cmd
+        assert "--lora_dropout" in cmd and "0.05" in cmd
+        assert "--lora_target_modules" in cmd and "attn_qv" in cmd
+
+    def test_build_cmd_omits_lora_when_disabled(self) -> None:
+        from lerobot_isaac_autoresearch.train_wrapper import _build_cmd
+
+        args, _ = parse_args(["--target_arch", "smolvla"])
+        cmd = _build_cmd(args)
+        for token in [
+            "--use_lora", "--lora_rank", "--lora_alpha",
+            "--lora_dropout", "--lora_target_modules",
+        ]:
+            assert token not in cmd
